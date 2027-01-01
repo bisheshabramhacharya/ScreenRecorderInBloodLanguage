@@ -1,0 +1,48 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 930 156" role="img" aria-label="Your game, then a copy on the graphics card, then the video chip, then video.mp4">
+<style>text{font-family:Consolas,Menlo,'DejaVu Sans Mono','Liberation Mono',monospace}
+.l{font-size:16px;fill:#6b2230}.w{font-size:16px;fill:#fff;font-weight:700}.s{font-size:13px;fill:#a79aa3}
+.p{font-size:16px;fill:#ff1f3d;animation:go 2.4s linear infinite}
+@keyframes go{0%{transform:translateX(0);opacity:0}15%{opacity:1}85%{opacity:1}100%{transform:translateX(76px);opacity:0}}
+@media (prefers-reduced-motion:reduce){*{animation:none!important}}</style>
+<rect width="930" height="156" rx="14" fill="#07060a"/>
+<text class="l" x="22 32 42 52 62 72 82 92 102 112 122 132 142 152 162 172" y="46">╔══════════════╗</text>
+<text class="l" x="22 172" y="66">║║</text>
+<text class="l" x="22 172" y="86">║║</text>
+<text class="l" x="22 172" y="106">║║</text>
+<text class="l" x="22 32 42 52 62 72 82 92 102 112 122 132 142 152 162 172" y="126">╚══════════════╝</text>
+<text class="w" x="57 67 77 87 107 117 127 137" y="80">YOURGAME</text>
+<text class="s" x="53.9 61.3 68.7 83.5 90.9 98.3 105.7 120.5 127.9 135.3 142.7" y="103">youjustplay</text>
+<text class="l" x="185 194.6 204.2 213.8 223.4 233 242.6 252.2" y="87">·······▶</text>
+<text class="p" x="182" y="87" style="animation-delay:-0.0s">█</text>
+<text class="p" x="182" y="87" style="animation-delay:-0.8s">█</text>
+<text class="p" x="182" y="87" style="animation-delay:-1.6s">█</text>
+<text class="l" x="264 274 284 294 304 314 324 334 344 354 364 374 384 394 404 414" y="46">╔══════════════╗</text>
+<text class="l" x="264 414" y="66">║║</text>
+<text class="l" x="264 414" y="86">║║</text>
+<text class="l" x="264 414" y="106">║║</text>
+<text class="l" x="264 274 284 294 304 314 324 334 344 354 364 374 384 394 404 414" y="126">╚══════════════╝</text>
+<text class="w" x="304 314 324 344 354 364 374" y="80">GPUCOPY</text>
+<text class="s" x="281.1 288.5 295.9 303.3 310.7 325.5 332.9 347.7 355.1 362.5 377.3 384.7 392.1 399.5" y="103">staysonthecard</text>
+<text class="l" x="427 436.6 446.2 455.8 465.4 475 484.6 494.2" y="87">·······▶</text>
+<text class="p" x="424" y="87" style="animation-delay:-0.0s">█</text>
+<text class="p" x="424" y="87" style="animation-delay:-0.8s">█</text>
+<text class="p" x="424" y="87" style="animation-delay:-1.6s">█</text>
+<text class="l" x="506 516 526 536 546 556 566 576 586 596 606 616 626 636 646 656" y="46">╔══════════════╗</text>
+<text class="l" x="506 656" y="66">║║</text>
+<text class="l" x="506 656" y="86">║║</text>
+<text class="l" x="506 656" y="106">║║</text>
+<text class="l" x="506 516 526 536 546 556 566 576 586 596 606 616 626 636 646 656" y="126">╚══════════════╝</text>
+<text class="w" x="536 546 556 566 576 596 606 616 626" y="80">VIDEOCHIP</text>
+<text class="s" x="519.4 526.8 534.2 541.6 556.4 563.8 571.2 586 593.4 600.8 608.2 615.6 623 630.4 637.8 645.2" y="103">doesthesqueezing</text>
+<text class="l" x="669 678.6 688.2 697.8 707.4 717 726.6 736.2" y="87">·······▶</text>
+<text class="p" x="666" y="87" style="animation-delay:-0.0s">█</text>
+<text class="p" x="666" y="87" style="animation-delay:-0.8s">█</text>
+<text class="p" x="666" y="87" style="animation-delay:-1.6s">█</text>
+<text class="l" x="748 758 768 778 788 798 808 818 828 838 848 858 868 878 888 898" y="46">╔══════════════╗</text>
+<text class="l" x="748 898" y="66">║║</text>
+<text class="l" x="748 898" y="86">║║</text>
+<text class="l" x="748 898" y="106">║║</text>
+<text class="l" x="748 758 768 778 788 798 808 818 828 838 848 858 868 878 888 898" y="126">╚══════════════╝</text>
+<text class="w" x="783 793 803 813 823 833 843 853 863" y="80">video.mp4</text>
+<text class="s" x="779.9 787.3 794.7 802.1 809.5 824.3 831.7 846.5 853.9 861.3 868.7" y="103">filedbydate</text>
+</svg>
