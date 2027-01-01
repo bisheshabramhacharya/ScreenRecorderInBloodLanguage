@@ -1,0 +1,144 @@
+/// Runs after a recording, at the lowest priority: saves still pictures an AI agent can look at.
+namespace recorder
+
+struct Shot { at_ms: i64, mark: bool }
+
+fn clock_text(ms: i64) -> str {
+    let t = ms / 1000
+    "${two(t / 60)}m${two(t % 60)}s"
+}
+fn two(n: i64) -> str { if n < 10 { "0$n" } else { "$n" } }
+
+/// One picture every 5 seconds, spread wider on long recordings so there are never more than about 120.
+fn plan_shots(len_ms: i64, marks: Vec<i64>) -> Vec<Shot> {
+    let step = std.num.max(5_000, len_ms / 120)
+    let out: Vec<Shot> = []
+    let t: i64 = 0
+    while t < len_ms {
+        out.push(Shot { at_ms: t, mark: false })
+        t += step
+    }
+    for m in marks { out.push(Shot { at_ms: m, mark: true }) }
+    out.sort_by { a, b => a.at_ms.cmp(b.at_ms) }
+    out
+}
+
+test "long recordings keep a bounded number of pictures" {
+    assert plan_shots(20_000, []).len() == 4
+    assert plan_shots(7_200_000, []).len() <= 121
+    let one = plan_shots(6_000, [5_500])
+    assert one.len() == 3 && one[2].mark && one[2].at_ms == 5_500
+    assert clock_text(125_000) == "02m05s"
+}
+
+/// Writes one picture as a JPEG.
+fn save_jpeg(wic: u64, file: str, bits: u64, w: u32, h: u32, stride: u32) needs { Win, Com, std.Unsafe } fails { WinErr } {
+    let s = mem(64)
+    let fmt = guid(GUID_WICPIXELFORMAT32BPPBGR)
+    let kind = guid(GUID_CONTAINERFORMATJPEG)
+    let name = wide(file)
+    defer free(s)
+    defer free(fmt)
+    defer free(kind)
+    defer free(name)
+    let bmp: u64 = 0
+    let stream: u64 = 0
+    let enc: u64 = 0
+    let frame: u64 = 0
+    let hr = Com.c7(slot(wic, IWICIMAGINGFACTORY_CREATEBITMAPFROMMEMORY), wic, w.to_u64(), h.to_u64(), fmt, stride.to_u64(), stride.to_u64() * h.to_u64(), bits, s)
+    if !bad(hr) { bmp = r64(s); hr = v1(wic, IWICIMAGINGFACTORY_CREATESTREAM, s) }
+    if !bad(hr) { stream = r64(s); hr = v2(stream, IWICSTREAM_INITIALIZEFROMFILENAME, name, 0x4000_0000) }
+    if !bad(hr) { hr = v3(wic, IWICIMAGINGFACTORY_CREATEENCODER, kind, 0, s) }
+    if !bad(hr) { enc = r64(s); hr = v2(enc, IWICBITMAPENCODER_INITIALIZE, stream, 2) }
+    if !bad(hr) { hr = v2(enc, IWICBITMAPENCODER_CREATENEWFRAME, s, 0) }
+    if !bad(hr) { frame = r64(s); hr = v1(frame, IWICBITMAPFRAMEENCODE_INITIALIZE, 0) }
+    if !bad(hr) { hr = v2(frame, IWICBITMAPFRAMEENCODE_WRITESOURCE, bmp, 0) }
+    if !bad(hr) { hr = v0(frame, IWICBITMAPFRAMEENCODE_COMMIT) }
+    if !bad(hr) { hr = v0(enc, IWICBITMAPENCODER_COMMIT) }
+    drop_com(mut frame)
+    drop_com(mut enc)
+    drop_com(mut stream)
+    drop_com(mut bmp)
+    ok(hr, "save picture")?
+}
+
+/// Opens `dir/video.mp4`, saves the planned pictures, and returns a line of text about each.
+fn save_shots(dir: str, shots: Vec<Shot>) -> Vec<str> needs { Win, Com, std.Unsafe } fails { WinErr } {
+    let s = mem(256)
+    let first: u64 = 0xFFFF_FFFC
+    let a = attrs(s)?
+    set32(a, MF_SOURCE_READER_ENABLE_VIDEO_PROCESSING, 1)
+    ok(Win.MFCreateSourceReaderFromURL(wide("$dir\\video.mp4"), a, s), "open recording")?
+    let rd = r64(s)
+    let _ = v2(rd, IMFSOURCEREADER_SETSTREAMSELECTION, 0xFFFF_FFFE, 0)
+    let _ = v2(rd, IMFSOURCEREADER_SETSTREAMSELECTION, first, 1)
+    ok(Win.MFCreateMediaType(s), "picture type")?
+    let t = r64(s)
+    set_id(t, MF_MT_MAJOR_TYPE, MFMEDIATYPE_VIDEO)
+    set_id(t, MF_MT_SUBTYPE, MFVIDEOFORMAT_RGB32)
+    ok(v3(rd, IMFSOURCEREADER_SETCURRENTMEDIATYPE, first, 0, t), "picture type")?
+    ok(v2(rd, IMFSOURCEREADER_GETCURRENTMEDIATYPE, first, s), "picture size")?
+    let cur = r64(s)
+    ok(v2(cur, IMFMEDIATYPE_GETUINT64, guid(MF_MT_FRAME_SIZE), s), "picture size")?
+    let h = r32(s)
+    let w = r32(s + 4)
+    let cls = guid(CLSID_WICIMAGINGFACTORY)
+    ok(Win.CoCreateInstance(cls, 0, 1, guid(IID_IWICIMAGINGFACTORY), s), "picture writer")?
+    let wic = r64(s)
+    let zero = mem(16)
+    let notes: Vec<str> = []
+    for shot in shots {
+        let want = shot.at_ms * 10_000
+        w64(s + 64, 20)
+        w64s(s + 72, want)
+        let seek = v2(rd, IMFSOURCEREADER_SETCURRENTPOSITION, zero, s + 64)
+        if bad(seek) {
+            notes.push("- ${clock_text(shot.at_ms)}: no picture (seek $seek)")
+            continue
+        }
+        let keep: u64 = 0
+        let keep_at: i64 = 0
+        let read: u32 = 0
+        loop {
+            w64(s + 24, 0)
+            read = v6(rd, IMFSOURCEREADER_READSAMPLE, first, 0, s, s + 8, s + 16, s + 24)
+            if bad(read) { break }
+            let got = r64(s + 24)
+            let at = r64s(s + 16)
+            let ended = r32(s + 8) & 2 != 0
+            if got != 0 {
+                // Keep the last picture at or before the asked time: that is what was on screen then.
+                if keep != 0 && at > want { drop_com(mut got); break }
+                drop_com(mut keep)
+                keep = got
+                keep_at = at
+            }
+            // Regular pictures take the nearest full picture, which is much less work.
+            if ended || (keep != 0 && (!shot.mark || keep_at >= want)) { break }
+        }
+        if keep == 0 {
+            notes.push("- ${clock_text(shot.at_ms)}: no picture (read $read, flags ${r32(s + 8)})")
+            continue
+        }
+        let when = clock_text(shot.at_ms)
+        let name = if shot.mark { "MARK_${when}_${shot.at_ms % 1000}.jpg" } else { "$when.jpg" }
+        if !bad(v1(keep, IMFSAMPLE_CONVERTTOCONTIGUOUSBUFFER, s)) {
+            let buf = r64(s)
+            if !bad(v3(buf, IMFMEDIABUFFER_LOCK, s, 0, 0)) {
+                let bits = r64(s)
+                let saved = try { save_jpeg(wic, "$dir\\frames\\$name", bits, w, h, w * 4)?; true } catch {
+                    WinErr { code, .. } => {
+                        notes.push("- $when: no picture (save $code)")
+                        false
+                    }
+                }
+                let _ = v0(buf, IMFMEDIABUFFER_UNLOCK)
+                if saved { notes.push(if shot.mark { "- **$when: LOOK HERE** -> frames/$name" } else { "- $when -> frames/$name" }) }
+            }
+            drop_com(mut buf)
+        }
+        drop_com(mut keep)
+    }
+    drop_com(mut rd)
+    notes
+}

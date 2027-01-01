@@ -1,0 +1,153 @@
+/// Records what you hear plus your microphone, lines both up by Windows' clock, and mixes them.
+namespace recorder
+
+/// How many sound frames the mixing ring holds: 4 seconds.
+const RING: i64 = 192_000
+/// Sound is written this far behind live, so late packets still land in place: 0.25 seconds.
+const DELAY: i64 = 12_000
+
+struct Source { speaker: bool, client: u64, cap: u64, next: i64, retry_at: i64, heard: bool }
+
+struct Mixer { src: [Source; 2], ring: u64, done: i64, s: u64, chunk: u64 }
+
+fn Source.close(mut a: Source) needs { Com, std.Unsafe } {
+    if a.client != 0 { let _ = v0(a.client, IAUDIOCLIENT_STOP) }
+    drop_com(mut a.cap)
+    drop_com(mut a.client)
+}
+
+fn Source.open(mut a: Source) needs { Win, Com, std.Unsafe } fails { WinErr } {
+    a.close()
+    let s = mem(128)
+    defer free(s)
+    let cls = guid(CLSID_MMDEVICEENUMERATOR)
+    let iid = guid(IID_IMMDEVICEENUMERATOR)
+    let acid = guid(IID_IAUDIOCLIENT)
+    let ccid = guid(IID_IAUDIOCAPTURECLIENT)
+    defer free(cls)
+    defer free(iid)
+    defer free(acid)
+    defer free(ccid)
+    ok(Win.CoCreateInstance(cls, 0, 23, iid, s), "sound devices")?
+    let list = r64(s)
+    let hr = v3(list, IMMDEVICEENUMERATOR_GETDEFAULTAUDIOENDPOINT, if a.speaker { 0 } else { 1 }, 0, s)
+    drop_com(mut list)
+    ok(hr, "find sound device")?
+    let dev = r64(s)
+    let hr2 = v4(dev, IMMDEVICE_ACTIVATE, acid, 23, 0, s)
+    drop_com(mut dev)
+    ok(hr2, "open sound device")?
+    a.client = r64(s)
+    // 16-bit stereo at 48 kHz. Windows converts from whatever the device uses.
+    w32(s + 16, 0x0002_0001)
+    w32(s + 20, 48_000)
+    w32(s + 24, 192_000)
+    w32(s + 28, 0x0010_0004)
+    w32(s + 32, 0)
+    let flags: u64 = if a.speaker { 0x8802_0000 } else { 0x8800_0000 }
+    ok(v6(a.client, IAUDIOCLIENT_INITIALIZE, 0, flags, 10_000_000, 0, s + 16, 0), "set up sound")?
+    ok(v2(a.client, IAUDIOCLIENT_GETSERVICE, ccid, s), "sound reader")?
+    a.cap = r64(s)
+    a.next = -1
+    ok(v0(a.client, IAUDIOCLIENT_START), "start sound")?
+}
+
+fn free(p: u64) needs { Win } { let _ = Win.LocalFree(p) }
+
+fn Mixer.new(mic: bool) -> Mixer needs { Win } {
+    Mixer {
+        src: [
+            Source { speaker: true, client: 0, cap: 0, next: -1, retry_at: 0, heard: false },
+            Source { speaker: false, client: 0, cap: 0, next: -1, retry_at: if mic { 0 } else { std.i64.MAX }, heard: false },
+        ]
+        ring: mem(RING.to_u64() * 8), done: 0, s: mem(128), chunk: 0,
+    }
+}
+
+fn Mixer.close(mut m: Mixer) needs { Win, Com, std.Unsafe } {
+    for i in 0..2u64 { m.src[i].close() }
+    free(m.ring)
+    free(m.s)
+}
+
+/// Reads waiting sound from both devices. A device that is missing or unplugged is retried each second.
+fn Mixer.pump(mut m: Mixer, start: i64, now: i64) needs { Win, Com, std.Unsafe } {
+    for i in 0..2u64 {
+        if m.src[i].cap == 0 {
+            if now < m.src[i].retry_at { continue }
+            m.src[i].retry_at = now + 10_000_000
+            try { m.src[i].open()? } catch {
+                WinErr { .. } => {
+                    m.src[i].close()
+                    continue
+                }
+            }
+        }
+        if !m.read(i, start) { m.src[i].close() }
+    }
+}
+
+/// Empties one device into the ring. False means the device went away.
+fn Mixer.read(mut m: Mixer, i: u64, start: i64) -> bool needs { Com, std.Unsafe } {
+    let s = m.s
+    let cap = m.src[i].cap
+    loop {
+        if bad(v1(cap, IAUDIOCAPTURECLIENT_GETNEXTPACKETSIZE, s)) { return false }
+        if r32(s) == 0 { return true }
+        if bad(v5(cap, IAUDIOCAPTURECLIENT_GETBUFFER, s, s + 8, s + 16, s + 24, s + 32)) { return false }
+        let data = r64(s)
+        let n = r32(s + 8).to_i64()
+        let silent = r32(s + 16) & 2 != 0
+        let at = (r64s(s + 32) - start) * SOUND_RATE / 10_000_000
+        let gap = at - m.src[i].next
+        // Follow the device's own count, and jump only when it is really off: over 50 ms.
+        let pos = if m.src[i].next < 0 || gap > 2_400 || gap < -2_400 { at } else { m.src[i].next }
+        m.src[i].next = pos + n
+        if !silent {
+            m.src[i].heard = true
+            for k in 0..n {
+                let f = pos + k
+                if f >= m.done && f < m.done + RING {
+                    let to = m.ring + (f % RING).to_u64() * 8
+                    let from = data + k.to_u64() * 4
+                    w32s(to, r32s(to) + r16s(from).to_i32())
+                    w32s(to + 4, r32s(to + 4) + r16s(from + 2).to_i32())
+                }
+            }
+        }
+        let _ = v1(cap, IAUDIOCAPTURECLIENT_RELEASEBUFFER, n.to_u64())
+    }
+}
+
+fn limit16(v: i32) -> i16 { std.num.clamp(v, -32_768, 32_767).to_i16() }
+
+/// Writes finished sound. Silence is written too, so sound never slides out of step with the video.
+fn Mixer.flush(mut m: Mixer, e: Enc, start: i64, now: i64, all: bool) needs { Win, Com, std.Unsafe } fails { WinErr } {
+    let goal = (now - start) * SOUND_RATE / 10_000_000 - (if all { 0 } else { DELAY })
+    while goal - m.done >= (if all { 1 } else { 4_800 }) {
+        let n = std.num.min(goal - m.done, 4_800)
+        ok(Win.MFCreateMemoryBuffer((n * 4).to_u32(), m.s), "sound buffer")?
+        let buf = r64(m.s)
+        ok(v3(buf, IMFMEDIABUFFER_LOCK, m.s, 0, 0), "sound buffer")?
+        let to = r64(m.s)
+        for k in 0..n {
+            let from = m.ring + ((m.done + k) % RING).to_u64() * 8
+            let o = to + k.to_u64() * 4
+            w16s(o, limit16(r32s(from)))
+            w16s(o + 2, limit16(r32s(from + 4)))
+            w64(from, 0)
+        }
+        let _ = v0(buf, IMFMEDIABUFFER_UNLOCK)
+        let _ = v1(buf, IMFMEDIABUFFER_SETCURRENTLENGTH, (n * 4).to_u64())
+        ok(Win.MFCreateSample(m.s), "sound sample")?
+        let sample = r64(m.s)
+        let _ = v1(sample, IMFSAMPLE_ADDBUFFER, buf)
+        let _ = v1(sample, IMFSAMPLE_SETSAMPLETIME, (m.done * 10_000_000 / SOUND_RATE).to_u64())
+        let _ = v1(sample, IMFSAMPLE_SETSAMPLEDURATION, (n * 10_000_000 / SOUND_RATE).to_u64())
+        let hr = v2(e.writer, IMFSINKWRITER_WRITESAMPLE, e.sound, sample)
+        drop_com(mut sample)
+        drop_com(mut buf)
+        ok(hr, "write sound")?
+        m.done += n
+    }
+}

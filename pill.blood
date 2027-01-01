@@ -1,0 +1,140 @@
+/// The small timer on the second monitor. It never takes focus, so the game keeps your keys and mouse.
+namespace recorder
+
+const PILL_W: i32 = 250
+const PILL_H: i32 = 34
+
+/// What the person asked for.
+@derive(Copy, Eq)
+enum Ask { Nothing, Toggle, Mark, Quit }
+
+struct Pill { hwnd: u64, font: u64, dark: u64, red: u64, grey: u64, s: u64, text: str, live: bool, screens: i64 }
+
+/// No pill, for test runs.
+fn Pill.none() -> Pill { Pill { hwnd: 0, font: 0, dark: 0, red: 0, grey: 0, s: 0, text: "", live: false, screens: 0 } }
+
+fn Pill.open() -> Pill needs { Win, Com, std.Unsafe } {
+    let s = mem(512)
+    let inst = Win.GetModuleHandleW(0)
+    let cls = wide("BloodRecorderPill")
+    let c = mem(80)
+    w32(c, 80)
+    // Windows' own default handler is enough: clicks and hotkeys are read straight from the queue.
+    w64(c + 8, proc_of("user32.dll", "DefWindowProcW"))
+    w64(c + 24, inst)
+    w64(c + 40, Win.LoadCursorW(0, 32_649))
+    w64(c + 64, cls)
+    let _ = Win.RegisterClassExW(c)
+    // On top, no taskbar button, never takes focus, see-through.
+    let hwnd = Win.CreateWindowExW(0x0808_0088, cls, wide("Screen Recorder in Blood Language"), 0x8000_0000, 0, 0, PILL_W, PILL_H, 0, 0, inst, 0)
+    let _ = Win.SetLayeredWindowAttributes(hwnd, 0, 225, 2)
+    let p = Pill {
+        hwnd, font: Win.CreateFontW(-15, 0, 0, 0, 600, 0, 0, 0, 1, 0, 0, 5, 0, wide("Segoe UI")),
+        dark: Win.CreateSolidBrush(0x0020_1C1C), red: Win.CreateSolidBrush(0x0040_40F0), grey: Win.CreateSolidBrush(0x0080_8080),
+        s, text: "", live: false, screens: 0,
+    }
+    // A glance every 20 seconds at whether the monitors changed, such as one waking up late.
+    let _ = Win.SetTimer(hwnd, 1, 20_000, 0)
+    p.place()
+    p
+}
+
+/// One number that changes when the monitors' layout changes.
+fn screens() -> i64 needs { Win } {
+    loop (i: i32 = 76, sum: i64 = Win.GetSystemMetrics(80).to_i64()) {
+        if i > 79 { break sum }
+        continue(i + 1, sum * 20_011 + Win.GetSystemMetrics(i).to_i64())
+    }
+}
+
+/// Puts the pill in the bottom right of the second monitor. With one monitor it stays hidden.
+fn Pill.place(mut p: Pill) needs { Win, std.Unsafe } {
+    let now = screens()
+    if now == p.screens { return }
+    p.screens = now
+    let dev = mem(840)
+    let mode = mem(220)
+    defer free(dev)
+    defer free(mode)
+    for i in 0..16u32 {
+        w32(dev, 840)
+        if Win.EnumDisplayDevicesW(0, i, dev, 0) == 0 { break }
+        let flags = r32(dev + 324)
+        if flags & 1 == 0 || flags & 4 != 0 { continue }
+        w16s(mode + 68, 220)
+        if Win.EnumDisplaySettingsW(dev + 4, 0xFFFF_FFFF, mode) == 0 { continue }
+        let x = r32s(mode + 76) + 10
+        let y = r32s(mode + 80) + 10
+        // A POINT passed by value: x in the low half, y in the high half.
+        let pt = (x.to_i64() & 0xFFFF_FFFF).to_u64() | (y.to_i64() & 0xFFFF_FFFF).to_u64() << 32
+        w32(p.s, 40)
+        if Win.GetMonitorInfoW(Win.MonitorFromPoint(pt, 2), p.s) == 0 { continue }
+        let right = r32s(p.s + 28)
+        let bottom = r32s(p.s + 32)
+        // 0x50 = show without taking focus. The all-ones handle means "above other windows".
+        let _ = Win.SetWindowPos(p.hwnd, 0xFFFF_FFFF_FFFF_FFFF, right - PILL_W - 12, bottom - PILL_H - 12, PILL_W, PILL_H, 0x50)
+        return
+    }
+}
+
+fn Pill.show(mut p: Pill, text: str, live: bool) needs { Win, std.Unsafe } {
+    if p.text == text && p.live == live { return }
+    p.text = text.clone()
+    p.live = live
+    p.paint()
+}
+
+fn Pill.paint(p: Pill) needs { Win, std.Unsafe } {
+    let dc = Win.GetDC(p.hwnd)
+    if dc == 0 { return }
+    let r = p.s + 128
+    w32s(r, 0)
+    w32s(r + 4, 0)
+    w32s(r + 8, PILL_W)
+    w32s(r + 12, PILL_H)
+    let _ = Win.FillRect(dc, r, p.dark)
+    let old = Win.SelectObject(dc, if p.live { p.red } else { p.grey })
+    let _ = Win.Ellipse(dc, 12, 11, 24, 23)
+    let _ = Win.SelectObject(dc, old)
+    let old_font = Win.SelectObject(dc, p.font)
+    let _ = Win.SetBkMode(dc, 1)
+    let _ = Win.SetTextColor(dc, 0x00F0_F0F0)
+    let t = wide(p.text)
+    let _ = Win.TextOutW(dc, 34, 7, t, p.text.len().to_i32())
+    free(t)
+    let x = wide("x")
+    let _ = Win.SetTextColor(dc, 0x00A0_A0A0)
+    let _ = Win.TextOutW(dc, PILL_W - 20, 6, x, 1)
+    free(x)
+    let _ = Win.SelectObject(dc, old_font)
+    let _ = Win.ReleaseDC(p.hwnd, dc)
+}
+
+/// Ctrl+Alt+R starts and stops, Ctrl+Alt+F flags a moment. No F keys, so 60% keyboards work. False if another app already has a key.
+fn hotkeys() -> bool needs { Win } {
+    // 0x4000 stops a held key from repeating. The Shift versions work while sprinting. Every combo
+    // needs its own number (odd = record, even = flag): Windows drops the first if two share one.
+    let a = Win.RegisterHotKey(0, 1, 0x4003, 0x52)
+    let b = Win.RegisterHotKey(0, 2, 0x4003, 0x46)
+    let _ = Win.RegisterHotKey(0, 3, 0x4007, 0x52)
+    let _ = Win.RegisterHotKey(0, 4, 0x4007, 0x46)
+    a != 0 && b != 0
+}
+
+/// Takes one waiting key press or click. With `wait` it sleeps, using no processor time, until one comes.
+fn Pill.next(p: Pill, wait: bool) -> Option<Ask> needs { Win, std.Unsafe } {
+    let m = p.s
+    if wait {
+        if Win.GetMessageW(m, 0, 0, 0) <= 0 { return .Some(.Quit) }
+    } else if Win.PeekMessageW(m, 0, 0, 0, 1) == 0 { return .None }
+    let kind = r32(m + 8)
+    if kind == 0x0312 { return .Some(if r64(m + 16) % 2 == 1 { .Toggle } else { .Mark }) }
+    if kind == 0x0202 {
+        let x = (r64(m + 24) & 0xFFFF).to_i32()
+        return .Some(if x > PILL_W - 30 { .Quit } else { .Toggle })
+    }
+    if kind == 0x0012 { return .Some(.Quit) }
+    let _ = Win.DispatchMessageW(m)
+    if kind == 0x000F { p.paint() }
+    .Some(.Nothing)
+}

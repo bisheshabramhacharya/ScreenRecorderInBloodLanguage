@@ -1,0 +1,209 @@
+/// Reads the main monitor with Windows' own desktop capture. Pictures stay on the graphics card.
+namespace recorder
+
+const DXGI_NOTHING_NEW: u32 = 0x887A_0027
+const BGRA: u32 = 87
+const NV12: u32 = 103
+
+/// The graphics card connection, made when recording starts and closed when it stops.
+struct Gpu { dev: u64, ctx: u64, vdev: u64, vctx: u64, output: u64 }
+
+fn Gpu.open() -> Gpu needs { Win, Com, std.Unsafe } fails { WinErr } {
+    let s = mem(256)
+    ok(Win.CreateDXGIFactory1(guid(IID_IDXGIFACTORY1), s), "open graphics")?
+    let factory = r64(s)
+    let adapter: u64 = 0
+    let output: u64 = 0
+    for a in 0..8u64 {
+        if output != 0 || bad(v2(factory, IDXGIFACTORY1_ENUMADAPTERS1, a, s)) { break }
+        adapter = r64(s)
+        for o in 0..8u64 {
+            if bad(v2(adapter, IDXGIADAPTER1_ENUMOUTPUTS, o, s)) { break }
+            let out = r64(s)
+            let _ = v1(out, IDXGIOUTPUT_GETDESC, s + 64)
+            // The main monitor always sits at 0,0.
+            if r32(s + 64 + 80) != 0 && r32s(s + 64 + 64) == 0 && r32s(s + 64 + 68) == 0 {
+                output = query(out, IID_IDXGIOUTPUT1, "main monitor")?
+                drop_com(mut out)
+                break
+            }
+            drop_com(mut out)
+        }
+        if output == 0 { drop_com(mut adapter) }
+    }
+    drop_com(mut factory)
+    if output == 0 { fail WinErr { what: "find main monitor", code: 0 } }
+    // 0x820 = BGRA + video support. Kind 0 because the adapter is given.
+    let hr = Win.D3D11CreateDevice(adapter, 0, 0, 0x820, 0, 0, 7, s, s + 8, s + 16)
+    drop_com(mut adapter)
+    ok(hr, "start graphics device")?
+    let dev = r64(s)
+    let ctx = r64(s + 16)
+    let lock = query(ctx, IID_ID3D10MULTITHREAD, "thread safety")?
+    let _ = v1(lock, ID3D10MULTITHREAD_SETMULTITHREADPROTECTED, 1)
+    drop_com(mut lock)
+    let vdev = query(dev, IID_ID3D11VIDEODEVICE, "video device")?
+    let vctx = query(ctx, IID_ID3D11VIDEOCONTEXT, "video context")?
+    let _ = Win.LocalFree(s)
+    Gpu { dev, ctx, vdev, vctx, output }
+}
+
+fn Gpu.close(mut g: Gpu) needs { Com, std.Unsafe } {
+    drop_com(mut g.vctx)
+    drop_com(mut g.vdev)
+    drop_com(mut g.ctx)
+    drop_com(mut g.output)
+    drop_com(mut g.dev)
+}
+
+/// `dup` is Windows' capture handle. `base` is the newest screen picture and `comp` is that
+/// picture with the mouse pointer drawn on it.
+struct Cap {
+    dup: u64, held: bool, have: bool
+    w: u32, h: u32
+    base: u64, comp: u64, surf: u64
+    base_view: u64, comp_view: u64
+    venum: u64, proc: u64
+    use_comp: bool, pointer: u64, hot_x: i32, hot_y: i32
+    tex_id: u64, s: u64
+}
+
+fn Cap.new() -> Cap needs { Win, std.Unsafe } {
+    Cap {
+        dup: 0, held: false, have: false, w: 0, h: 0, base: 0, comp: 0, surf: 0, base_view: 0, comp_view: 0,
+        venum: 0, proc: 0, use_comp: false, pointer: 0, hot_x: 0, hot_y: 0, tex_id: guid(IID_ID3D11TEXTURE2D), s: mem(512),
+    }
+}
+
+fn Cap.close(mut c: Cap) needs { Com, std.Unsafe } {
+    if c.held { let _ = v0(c.dup, IDXGIOUTPUTDUPLICATION_RELEASEFRAME) }
+    c.held = false
+    c.have = false
+    drop_com(mut c.base_view)
+    drop_com(mut c.comp_view)
+    drop_com(mut c.surf)
+    drop_com(mut c.base)
+    drop_com(mut c.comp)
+    drop_com(mut c.proc)
+    drop_com(mut c.venum)
+    drop_com(mut c.dup)
+}
+
+fn screen_tex(g: Gpu, s: u64, w: u32, h: u32, misc: u32) -> u64 needs { Com, std.Unsafe } fails { WinErr } {
+    for i in 0..12u64 { w32(s + i * 4, 0) }
+    w32(s, w)
+    w32(s + 4, h)
+    w32(s + 8, 1)
+    w32(s + 12, 1)
+    w32(s + 16, BGRA)
+    w32(s + 20, 1)
+    w32(s + 32, 0x28)
+    w32(s + 40, misc)
+    ok(v3(g.dev, ID3D11DEVICE_CREATETEXTURE2D, s, 0, s + 64), "make screen picture")?
+    r64(s + 64)
+}
+
+/// Starts capture, or restarts it after the game changes resolution or screen mode.
+fn Cap.open(mut c: Cap, g: Gpu, out_w: u32, out_h: u32) needs { Com, std.Unsafe } fails { WinErr } {
+    c.close()
+    let s = c.s
+    ok(v2(g.output, IDXGIOUTPUT1_DUPLICATEOUTPUT, g.dev, s), "start screen capture")?
+    c.dup = r64(s)
+    let _ = v1(c.dup, IDXGIOUTPUTDUPLICATION_GETDESC, s)
+    c.w = r32(s)
+    c.h = r32(s + 4)
+    c.base = screen_tex(g, s, c.w, c.h, 0)?
+    c.comp = screen_tex(g, s, c.w, c.h, 0x200)?
+    c.surf = com_as(c.comp, s, IID_IDXGISURFACE1, "pointer surface")?
+
+    for i in 0..10u64 { w32(s + i * 4, 0) }
+    w32(s + 4, 60)
+    w32(s + 8, 1)
+    w32(s + 12, c.w)
+    w32(s + 16, c.h)
+    w32(s + 20, 60)
+    w32(s + 24, 1)
+    w32(s + 28, out_w)
+    w32(s + 32, out_h)
+    w32(s + 36, 1)
+    ok(v2(g.vdev, ID3D11VIDEODEVICE_CREATEVIDEOPROCESSORENUMERATOR, s, s + 64), "colour converter list")?
+    c.venum = r64(s + 64)
+    ok(v3(g.vdev, ID3D11VIDEODEVICE_CREATEVIDEOPROCESSOR, c.venum, 0, s + 64), "colour converter")?
+    c.proc = r64(s + 64)
+    // Turn off the driver's picture "improvements": they cost time and change the image.
+    let _ = v3(g.vctx, ID3D11VIDEOCONTEXT_VIDEOPROCESSORSETSTREAMAUTOPROCESSINGMODE, c.proc, 0, 0)
+    w32(s, 0)
+    let _ = v3(g.vctx, ID3D11VIDEOCONTEXT_VIDEOPROCESSORSETSTREAMCOLORSPACE, c.proc, 0, s)
+    w32(s, 20) // BT.709, normal video range
+    let _ = v2(g.vctx, ID3D11VIDEOCONTEXT_VIDEOPROCESSORSETOUTPUTCOLORSPACE, c.proc, s)
+    for i in 0..4u64 { w32(s + i * 4, 0) }
+    w32(s + 4, 1)
+    ok(v4(g.vdev, ID3D11VIDEODEVICE_CREATEVIDEOPROCESSORINPUTVIEW, c.base, c.venum, s, s + 64), "screen view")?
+    c.base_view = r64(s + 64)
+    ok(v4(g.vdev, ID3D11VIDEODEVICE_CREATEVIDEOPROCESSORINPUTVIEW, c.comp, c.venum, s, s + 64), "pointer view")?
+    c.comp_view = r64(s + 64)
+}
+
+/// `query` without `Win`, for code that runs while recording.
+fn com_as(this: u64, s: u64, g: [u64; 2], what: str) -> u64 needs { Com, std.Unsafe } fails { WinErr } {
+    w64(s, g[0])
+    w64(s + 8, g[1])
+    ok(v2(this, IUNKNOWN_QUERYINTERFACE, s, s + 16), what)?
+    r64(s + 16)
+}
+
+/// Takes the newest picture. Returns whether anything on screen changed.
+///
+/// Each picture is copied and given straight back, so Windows can line up the next one. Holding it
+/// between calls halves the frame rate.
+fn Cap.grab(mut c: Cap, g: Gpu) -> bool needs { Win, Com, std.Unsafe } fails { WinErr } {
+    let s = c.s
+    let hr = v3(c.dup, IDXGIOUTPUTDUPLICATION_ACQUIRENEXTFRAME, 0, s, s + 64)
+    if hr == DXGI_NOTHING_NEW { return false }
+    ok(hr, "read screen")?
+    c.held = true
+    let res = r64(s + 64)
+    let new_picture = r64(s) != 0 || !c.have
+    let moved = r64(s + 8) != 0
+    if new_picture {
+        w64(s + 72, 0)
+        let hr2 = v2(res, IUNKNOWN_QUERYINTERFACE, c.tex_id, s + 72)
+        let tex = r64(s + 72)
+        if !bad(hr2) { let _ = v2(g.ctx, ID3D11DEVICECONTEXT_COPYRESOURCE, c.base, tex) }
+        drop_com(mut tex)
+        drop_com(mut res)
+        ok(hr2, "read picture")?
+        c.have = true
+    } else {
+        drop_com(mut res)
+    }
+    c.held = false
+    ok(v0(c.dup, IDXGIOUTPUTDUPLICATION_RELEASEFRAME), "release picture")?
+    let was = c.use_comp
+    c.use_comp = c.draw_pointer(g)
+    new_picture || (moved && c.use_comp) || was != c.use_comp
+}
+
+/// Draws the mouse pointer when it is visible. In a match the game hides it, so this costs nothing.
+fn Cap.draw_pointer(mut c: Cap, g: Gpu) -> bool needs { Win, Com, std.Unsafe } {
+    let s = c.s + 128
+    w32(s, 24)
+    if Win.GetCursorInfo(s) == 0 || r32(s + 4) & 1 == 0 { return false }
+    let icon = r64(s + 8)
+    let x = r32s(s + 16)
+    let y = r32s(s + 20)
+    if x < 0 || y < 0 || x >= c.w.to_i32() || y >= c.h.to_i32() { return false }
+    if icon != c.pointer {
+        if Win.GetIconInfo(icon, s + 32) == 0 { return false }
+        c.pointer = icon
+        c.hot_x = r32s(s + 36)
+        c.hot_y = r32s(s + 40)
+        if r64(s + 48) != 0 { let _ = Win.DeleteObject(r64(s + 48)) }
+        if r64(s + 56) != 0 { let _ = Win.DeleteObject(r64(s + 56)) }
+    }
+    let _ = v2(g.ctx, ID3D11DEVICECONTEXT_COPYRESOURCE, c.comp, c.base)
+    if bad(v2(c.surf, IDXGISURFACE1_GETDC, 0, s + 64)) { return false }
+    let _ = Win.DrawIconEx(r64(s + 64), x - c.hot_x, y - c.hot_y, icon, 0, 0, 0, 0, 3)
+    let _ = v1(c.surf, IDXGISURFACE1_RELEASEDC, 0)
+    true
+}

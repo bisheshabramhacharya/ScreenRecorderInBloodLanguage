@@ -1,0 +1,176 @@
+/// Thin Windows layer: flat Win32 calls, COM calls by slot, and raw memory helpers.
+/// Pointers and handles are plain `u64` here; every caller stays inside this package.
+namespace recorder
+
+extern service Win {
+    fn LocalAlloc(flags: u32, n: u64) -> u64 = "LocalAlloc"
+    fn LocalFree(p: u64) -> u64 = "LocalFree"
+    fn MultiByteToWideChar(cp: u32, flags: u32, src: u64, n: i32, dst: u64, cap: i32) -> i32 = "MultiByteToWideChar"
+    fn GetProcAddress(m: u64, name: u64) -> u64 = "GetProcAddress"
+    fn GetModuleHandleW(name: u64) -> u64 = "GetModuleHandleW"
+    fn CreateMutexW(sec: u64, own: i32, name: u64) -> u64 = "CreateMutexW"
+    fn CreateWaitableTimerExW(sec: u64, name: u64, flags: u32, access: u32) -> u64 = "CreateWaitableTimerExW"
+    fn SetWaitableTimer(t: u64, due: u64, period: i32, cb: u64, arg: u64, resume: i32) -> i32 = "SetWaitableTimer"
+    fn GetLocalTime(st: u64) = "GetLocalTime"
+    fn GetDiskFreeSpaceExW(dir: u64, avail: u64, total: u64, free: u64) -> i32 = "GetDiskFreeSpaceExW"
+    fn SetPriorityClass(p: u64, c: u32) -> i32 = "SetPriorityClass"
+
+    fn SetProcessWorkingSetSize(p: u64, lo: u64, hi: u64) -> i32 = "SetProcessWorkingSetSize"
+    fn GetSystemMetrics(i: i32) -> i32 = "GetSystemMetrics"
+    fn FindWindowW(cls: u64, title: u64) -> u64 = "FindWindowW"
+    fn SetTimer(h: u64, id: u64, ms: u32, cb: u64) -> u64 = "SetTimer"
+
+    fn RegisterClassExW(c: u64) -> u16 = "RegisterClassExW"
+    fn CreateWindowExW(ex: u32, cls: u64, title: u64, style: u32, x: i32, y: i32, w: i32, h: i32, parent: u64, menu: u64, inst: u64, param: u64) -> u64 = "CreateWindowExW"
+    fn SetLayeredWindowAttributes(h: u64, key: u32, alpha: u8, flags: u32) -> i32 = "SetLayeredWindowAttributes"
+    fn SetWindowPos(h: u64, after: u64, x: i32, y: i32, w: i32, ht: i32, flags: u32) -> i32 = "SetWindowPos"
+    fn PeekMessageW(m: u64, h: u64, lo: u32, hi: u32, remove: u32) -> i32 = "PeekMessageW"
+    fn GetMessageW(m: u64, h: u64, lo: u32, hi: u32) -> i32 = "GetMessageW"
+    fn DispatchMessageW(m: u64) -> u64 = "DispatchMessageW"
+    fn RegisterHotKey(h: u64, id: i32, mods: u32, vk: u32) -> i32 = "RegisterHotKey"
+    fn EnumDisplayDevicesW(dev: u64, i: u32, out: u64, flags: u32) -> i32 = "EnumDisplayDevicesW"
+    fn EnumDisplaySettingsW(dev: u64, mode: u32, out: u64) -> i32 = "EnumDisplaySettingsW"
+    fn MonitorFromPoint(pt: u64, flags: u32) -> u64 = "MonitorFromPoint"
+    fn GetMonitorInfoW(m: u64, out: u64) -> i32 = "GetMonitorInfoW"
+    fn GetCursorInfo(out: u64) -> i32 = "GetCursorInfo"
+    fn GetIconInfo(icon: u64, out: u64) -> i32 = "GetIconInfo"
+    fn DrawIconEx(dc: u64, x: i32, y: i32, icon: u64, w: i32, h: i32, step: u32, brush: u64, flags: u32) -> i32 = "DrawIconEx"
+    fn GetDC(h: u64) -> u64 = "GetDC"
+    fn ReleaseDC(h: u64, dc: u64) -> i32 = "ReleaseDC"
+    fn FillRect(dc: u64, r: u64, brush: u64) -> i32 = "FillRect"
+    fn LoadCursorW(inst: u64, id: u64) -> u64 = "LoadCursorW"
+
+    fn CreateSolidBrush(c: u32) -> u64 = "CreateSolidBrush"
+    fn CreateFontW(h: i32, w: i32, esc: i32, ori: i32, weight: i32, it: u32, ul: u32, so: u32, cs: u32, op: u32, cp: u32, q: u32, pf: u32, face: u64) -> u64 = "CreateFontW"
+    fn SelectObject(dc: u64, o: u64) -> u64 = "SelectObject"
+    fn DeleteObject(o: u64) -> i32 = "DeleteObject"
+    fn SetBkMode(dc: u64, m: i32) -> i32 = "SetBkMode"
+    fn SetTextColor(dc: u64, c: u32) -> u32 = "SetTextColor"
+    fn TextOutW(dc: u64, x: i32, y: i32, s: u64, n: i32) -> i32 = "TextOutW"
+    fn Ellipse(dc: u64, l: i32, t: i32, r: i32, b: i32) -> i32 = "Ellipse"
+
+    fn ShellExecuteW(h: u64, verb: u64, file: u64, args: u64, dir: u64, show: i32) -> u64 = "ShellExecuteW"
+
+    fn CoInitializeEx(r: u64, mode: u32) -> u32 = "CoInitializeEx"
+    fn CoCreateInstance(cls: u64, outer: u64, ctx: u32, iid: u64, out: u64) -> u32 = "CoCreateInstance"
+    fn CreateDXGIFactory1(iid: u64, out: u64) -> u32 = "CreateDXGIFactory1"
+    fn D3D11CreateDevice(ad: u64, kind: u32, sw: u64, flags: u32, levels: u64, n: u32, sdk: u32, dev: u64, got: u64, ctx: u64) -> u32 = "D3D11CreateDevice"
+    fn MFStartup(v: u32, flags: u32) -> u32 = "MFStartup"
+    fn MFCreateDXGIDeviceManager(token: u64, out: u64) -> u32 = "MFCreateDXGIDeviceManager"
+    fn MFCreateAttributes(out: u64, n: u32) -> u32 = "MFCreateAttributes"
+    fn MFCreateMediaType(out: u64) -> u32 = "MFCreateMediaType"
+    fn MFCreateSample(out: u64) -> u32 = "MFCreateSample"
+    fn MFCreateMemoryBuffer(n: u32, out: u64) -> u32 = "MFCreateMemoryBuffer"
+    fn MFCreateVideoSampleAllocatorEx(iid: u64, out: u64) -> u32 = "MFCreateVideoSampleAllocatorEx"
+    fn MFCreateSinkWriterFromURL(url: u64, bs: u64, attr: u64, out: u64) -> u32 = "MFCreateSinkWriterFromURL"
+    fn MFCreateSourceReaderFromURL(url: u64, attr: u64, out: u64) -> u32 = "MFCreateSourceReaderFromURL"
+}
+
+/// Calls a function by address. COM methods are found in the object's table of addresses.
+extern service Com {
+    @indirect fn c0(fp: u64, this: u64) -> u32;
+    @indirect fn c1(fp: u64, this: u64, a: u64) -> u32;
+    @indirect fn c2(fp: u64, this: u64, a: u64, b: u64) -> u32;
+    @indirect fn c3(fp: u64, this: u64, a: u64, b: u64, c: u64) -> u32;
+    @indirect fn c4(fp: u64, this: u64, a: u64, b: u64, c: u64, d: u64) -> u32;
+    @indirect fn c5(fp: u64, this: u64, a: u64, b: u64, c: u64, d: u64, e: u64) -> u32;
+    @indirect fn c6(fp: u64, this: u64, a: u64, b: u64, c: u64, d: u64, e: u64, f: u64) -> u32;
+    @indirect fn c7(fp: u64, this: u64, a: u64, b: u64, c: u64, d: u64, e: u64, f: u64, g: u64) -> u32;
+    @indirect fn wait(fp: u64, h: u64, ms: u32) -> u32;
+    @indirect fn qpc(fp: u64, out: u64) -> i32;
+    @indirect fn path(fp: u64, m: u64, out: u64, n: u32) -> u32;
+}
+
+/// A Windows call that failed: which step, and the error number Windows gave.
+pub struct WinErr { what: str, code: u32 }
+
+fn r8(a: u64) -> u8 needs { std.Unsafe } { let p: std.ffi.Ptr<u8> = std.ffi.Ptr.from_raw(a); p.read() }
+fn r16s(a: u64) -> i16 needs { std.Unsafe } { let p: std.ffi.Ptr<i16> = std.ffi.Ptr.from_raw(a); p.read() }
+fn r16(a: u64) -> u16 needs { std.Unsafe } { let p: std.ffi.Ptr<u16> = std.ffi.Ptr.from_raw(a); p.read() }
+fn r32(a: u64) -> u32 needs { std.Unsafe } { let p: std.ffi.Ptr<u32> = std.ffi.Ptr.from_raw(a); p.read() }
+fn r32s(a: u64) -> i32 needs { std.Unsafe } { let p: std.ffi.Ptr<i32> = std.ffi.Ptr.from_raw(a); p.read() }
+fn r64(a: u64) -> u64 needs { std.Unsafe } { let p: std.ffi.Ptr<u64> = std.ffi.Ptr.from_raw(a); p.read() }
+fn r64s(a: u64) -> i64 needs { std.Unsafe } { let p: std.ffi.Ptr<i64> = std.ffi.Ptr.from_raw(a); p.read() }
+fn w8(a: u64, v: u8) needs { std.Unsafe } { let p: std.ffi.MutPtr<u8> = std.ffi.MutPtr.from_raw(a); p.write(v) }
+fn w16s(a: u64, v: i16) needs { std.Unsafe } { let p: std.ffi.MutPtr<i16> = std.ffi.MutPtr.from_raw(a); p.write(v) }
+fn w32(a: u64, v: u32) needs { std.Unsafe } { let p: std.ffi.MutPtr<u32> = std.ffi.MutPtr.from_raw(a); p.write(v) }
+fn w32s(a: u64, v: i32) needs { std.Unsafe } { let p: std.ffi.MutPtr<i32> = std.ffi.MutPtr.from_raw(a); p.write(v) }
+fn w64(a: u64, v: u64) needs { std.Unsafe } { let p: std.ffi.MutPtr<u64> = std.ffi.MutPtr.from_raw(a); p.write(v) }
+fn w64s(a: u64, v: i64) needs { std.Unsafe } { let p: std.ffi.MutPtr<i64> = std.ffi.MutPtr.from_raw(a); p.write(v) }
+
+/// Zeroed memory that stays until `Win.LocalFree`.
+fn mem(n: u64) -> u64 needs { Win } { Win.LocalAlloc(0x40, n) }
+
+/// Zero-terminated UTF-16 copy of `s`.
+fn wide(s: str) -> u64 needs { Win, std.Unsafe } {
+    let n = s.len()
+    let src = mem(n + 1)
+    for i in 0..n { w8(src + i, s.byte(i)) }
+    let dst = mem(n * 2 + 2)
+    if n > 0 { let _ = Win.MultiByteToWideChar(65001, 0, src, n.to_i32(), dst, n.to_i32()) }
+    let _ = Win.LocalFree(src)
+    dst
+}
+
+fn guid(g: [u64; 2]) -> u64 needs { Win, std.Unsafe } {
+    let p = mem(16)
+    w64(p, g[0])
+    w64(p + 8, g[1])
+    p
+}
+
+fn slot(this: u64, i: u64) -> u64 needs { std.Unsafe } { r64(r64(this) + i * 8) }
+fn v0(this: u64, i: u64) -> u32 needs { Com, std.Unsafe } { Com.c0(slot(this, i), this) }
+fn v1(this: u64, i: u64, a: u64) -> u32 needs { Com, std.Unsafe } { Com.c1(slot(this, i), this, a) }
+fn v2(this: u64, i: u64, a: u64, b: u64) -> u32 needs { Com, std.Unsafe } { Com.c2(slot(this, i), this, a, b) }
+fn v3(this: u64, i: u64, a: u64, b: u64, c: u64) -> u32 needs { Com, std.Unsafe } { Com.c3(slot(this, i), this, a, b, c) }
+fn v4(this: u64, i: u64, a: u64, b: u64, c: u64, d: u64) -> u32 needs { Com, std.Unsafe } { Com.c4(slot(this, i), this, a, b, c, d) }
+fn v5(this: u64, i: u64, a: u64, b: u64, c: u64, d: u64, e: u64) -> u32 needs { Com, std.Unsafe } { Com.c5(slot(this, i), this, a, b, c, d, e) }
+fn v6(this: u64, i: u64, a: u64, b: u64, c: u64, d: u64, e: u64, f: u64) -> u32 needs { Com, std.Unsafe } { Com.c6(slot(this, i), this, a, b, c, d, e, f) }
+
+/// Lets go of a COM object and clears the handle, so a second call is harmless.
+fn drop_com(mut p: u64) needs { Com, std.Unsafe } {
+    if p != 0 { let _ = v0(p, IUNKNOWN_RELEASE) }
+    p = 0
+}
+
+fn bad(hr: u32) -> bool { hr >= 0x8000_0000 }
+fn ok(hr: u32, what: str) fails { WinErr } { if bad(hr) { fail WinErr { what: what.clone(), code: hr } } }
+
+/// Asks a COM object for another of its interfaces.
+fn query(this: u64, g: [u64; 2], what: str) -> u64 needs { Win, Com, std.Unsafe } fails { WinErr } {
+    let s = mem(8)
+    let id = guid(g)
+    let hr = v2(this, IUNKNOWN_QUERYINTERFACE, id, s)
+    let p = r64(s)
+    let _ = Win.LocalFree(s)
+    let _ = Win.LocalFree(id)
+    ok(hr, what)?
+    p
+}
+
+/// Windows' precise clock, in units of 100 nanoseconds.
+@derive(Copy)
+struct Clock { fp: u64, freq: i64, s: u64 }
+
+fn proc_of(dll: str, name: str) -> u64 needs { Win, std.Unsafe } {
+    let d = wide(dll)
+    let n = mem(name.len() + 1)
+    for i in 0..name.len() { w8(n + i, name.byte(i)) }
+    let p = Win.GetProcAddress(Win.GetModuleHandleW(d), n)
+    let _ = Win.LocalFree(d)
+    let _ = Win.LocalFree(n)
+    p
+}
+
+fn Clock.open() -> Clock needs { Win, Com, std.Unsafe } {
+    let s = mem(8)
+    let _ = Com.qpc(proc_of("kernel32.dll", "QueryPerformanceFrequency"), s)
+    Clock { fp: proc_of("kernel32.dll", "QueryPerformanceCounter"), freq: r64s(s), s }
+}
+
+fn Clock.now(c: Clock) -> i64 needs { Com, std.Unsafe } {
+    let _ = Com.qpc(c.fp, c.s)
+    let v = r64s(c.s)
+    if c.freq == 10_000_000 { v } else { v / c.freq * 10_000_000 + v % c.freq * 10_000_000 / c.freq }
+}

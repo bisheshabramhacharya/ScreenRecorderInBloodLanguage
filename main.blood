@@ -1,0 +1,272 @@
+/// Screen Recorder in Blood Language: records the main monitor, game sound and microphone with as little work as it can.
+///
+///   recorder.exe                     wait for Ctrl+Alt+R
+///   recorder.exe --seconds N DIR     record N seconds into DIR, then quit (used for testing)
+///   recorder.exe --frames DIR MS     save still pictures from a finished recording
+///   recorder.exe --idle TEXT         how a fresh copy takes over after a recording
+///   --no-mic                         leave the microphone out
+namespace recorder
+
+/// Recording stops by itself when the drive has less than this left.
+const MIN_FREE: u64 = 2_000_000_000
+
+struct Rec {
+    gpu: Gpu, cap: Cap, enc: Enc, mix: Mixer
+    dir: str, start: i64, last: i64, shown: i64, retry_at: i64
+    marks: Vec<i64>
+    late: u64, worst: i64, work: i64, ticks: u64
+}
+
+fn Rec.open(dir: str, mic: bool, clock: Clock) -> Rec needs { Win, Com, std.Unsafe } fails { WinErr } {
+    let gpu = Gpu.open()?
+    let cap = Cap.new()
+    try { cap.open(gpu, OUT_W, OUT_H)? } catch { WinErr { what, code } => { gpu.close(); fail WinErr { what, code } } }
+    let enc = Enc.open(gpu, "$dir\\video.mp4")?
+    let mix = Mixer.new(mic)
+    // Opening sound devices is slow, so do it before the clock starts.
+    mix.pump(clock.now(), clock.now())
+    Rec { gpu, cap, enc, mix, dir: dir.clone(), start: clock.now(), last: -1, shown: -100, retry_at: 0, marks: [], late: 0, worst: 0, work: 0, ticks: 0 }
+}
+
+/// One 60th of a second of work.
+fn Rec.tick(mut r: Rec, clock: Clock) needs { Win, Com, std.Unsafe } fails { WinErr } {
+    let now = clock.now()
+    let n = (now - r.start) * FPS / 10_000_000
+    if n > r.last {
+        // The PC went to sleep. End here instead of filling the gap with hours of silence.
+        if n > r.last + 10 * FPS { fail WinErr { what: "keep recording, the PC slept or froze", code: 0 } }
+        if r.last >= 0 && n > r.last + 1 { r.late += 1 }
+        let fresh = false
+        if r.cap.dup != 0 {
+            try { fresh = r.cap.grab(r.gpu)? } catch { WinErr { .. } => {
+                // The game changed resolution or screen mode, or Windows showed a secure screen.
+                r.enc.forget_views()
+                r.cap.close()
+            } }
+        } else if now >= r.retry_at {
+            r.retry_at = now + 2_000_000
+            try { r.cap.open(r.gpu, OUT_W, OUT_H)? } catch { WinErr { .. } => r.cap.close() }
+        }
+        // Skip pictures where nothing changed, but write a few a second so the video stays easy to seek.
+        if r.cap.have && (fresh || n - r.shown >= 15) {
+            r.enc.picture(r.gpu, r.cap, n)?
+            r.shown = n
+        }
+        r.last = n
+    }
+    r.ticks += 1
+    if r.ticks % 2 == 0 {
+        r.mix.pump(r.start, now)
+        r.mix.flush(r.enc, r.start, now, false)?
+    }
+    let took = clock.now() - now
+    r.work += took
+    if took > r.worst { r.worst = took }
+}
+
+/// Closes everything and returns the length in milliseconds.
+fn Rec.close(mut r: Rec, clock: Clock) -> i64 needs { Win, Com, std.Unsafe } fails { WinErr } {
+    // Sound ends with the picture, also after the PC slept.
+    let end = std.num.min(clock.now(), r.start + (r.last + 2) * 10_000_000 / FPS)
+    r.mix.pump(r.start, end)
+    let sound = try { r.mix.flush(r.enc, r.start, end, true)?; true } catch { WinErr { .. } => false }
+    r.mix.close()
+    let done = try r.enc.close()
+    r.cap.close()
+    r.gpu.close()
+    if done is .Err(x) { fail WinErr { what: x.what.clone(), code: x.code } }
+    if !sound { fail WinErr { what: "finish sound", code: 0 } }
+    (end - r.start) / 10_000
+}
+
+fn pad(n: u16) -> str { if n < 10 { "0$n" } else { "$n" } }
+
+const MONTHS: [str; 12] = ["January", "February", "March", "April", "May", "June", "July", "August", "September", "October", "November", "December"]
+const DAYS: [str; 7] = ["Sunday", "Monday", "Tuesday", "Wednesday", "Thursday", "Friday", "Saturday"]
+
+@derive(Copy)
+struct When { year: u16, month: u16, weekday: u16, day: u16, hour: u16, minute: u16, second: u16 }
+
+fn now_parts() -> When needs { Win, std.Unsafe } {
+    let t = mem(16)
+    defer free(t)
+    Win.GetLocalTime(t)
+    When { year: r16(t), month: r16(t + 2), weekday: r16(t + 4), day: r16(t + 6), hour: r16(t + 8), minute: r16(t + 10), second: r16(t + 12) }
+}
+
+/// Month folder, then day folder, then the time. The numbers in front keep everything in order.
+fn dated_path(w: When) -> str {
+    let twelve = if w.hour % 12 == 0 { 12 } else { w.hour % 12 }
+    let half = if w.hour < 12 { "AM" } else { "PM" }
+    let month = MONTHS[w.month.to_u64() - 1]
+    let day = DAYS[w.weekday.to_u64()]
+    "${w.year}-${pad(w.month)} $month\\${pad(w.day)} $day\\${pad(w.hour)}-${pad(w.minute)}-${pad(w.second)} ($twelve.${pad(w.minute)} $half)"
+}
+
+test "recordings are filed by month, day and time" {
+    let w = When { year: 2027, month: 1, weekday: 5, day: 1, hour: 22, minute: 5, second: 9 }
+    assert dated_path(w) == "2027-01 January\\01 Friday\\22-05-09 (10.05 PM)"
+    assert dated_path(When { hour: 0, ..w }) == "2027-01 January\\01 Friday\\00-05-09 (12.05 AM)"
+    assert dated_path(When { hour: 12, month: 12, weekday: 0, day: 31, ..w }) == "2027-12 December\\31 Sunday\\12-05-09 (12.05 PM)"
+}
+
+fn free_space(dir: str) -> u64 needs { Win, std.Unsafe } {
+    let s = mem(8)
+    let d = wide(dir)
+    defer free(s)
+    defer free(d)
+    if Win.GetDiskFreeSpaceExW(d, s, 0, 0) == 0 { std.u64.MAX } else { r64(s) }
+}
+
+/// Starts another copy of this program.
+fn launch(args: str) needs { Win, Com, std.Unsafe } {
+    let exe = mem(1040)
+    let _ = Com.path(proc_of("kernel32.dll", "GetModuleFileNameW"), 0, exe, 520)
+    let a = wide(args)
+    let _ = Win.ShellExecuteW(0, 0, exe, a, 0, 0)
+    free(a)
+    free(exe)
+}
+
+fn make_frames(dir: str, ms: i64) needs { Win, Com, std.Unsafe, std.sys.Fs } fails { WinErr, std.sys.IoError } {
+    // Idle priority: this only runs when the processor has nothing better to do. Windows' stronger
+    // "background mode" also caps memory, which made the video decoder fail at random.
+    let _ = Win.SetPriorityClass(0xFFFF_FFFF_FFFF_FFFF, 0x40)
+    std.sys.Fs.make_dir_all("$dir\\frames")?
+    let marks: Vec<i64> = []
+    for line in (std.sys.Fs.read_text("$dir\\marks.txt") ?? "").lines() {
+        let m = std.num.parse_i64(line.trim()) ?? -1
+        if m >= 0 { marks.push(m) }
+    }
+    let count = marks.len()
+    let notes = save_shots(dir, plan_shots(ms, marks))?
+    let text = "# Screen recording for agents\n\n- Video: video.mp4 (${clock_text(ms)} long, 1920x1080)\n- Moments the person marked: $count. Start with the pictures named MARK.\n- The sound is the game and the person's voice together.\n\n## Pictures\n\n${std.text.join(notes, "\n")}\n"
+    std.sys.write_text("$dir\\notes.md", text)?
+}
+
+fn Rec.wait_tick(r: Rec, clock: Clock, timer: u64, wait_fp: u64, s: u64) needs { Win, Com, std.Unsafe } {
+    let due = r.start + (r.last + 1) * 10_000_000 / FPS + 1
+    let left = due - clock.now()
+    if left <= 0 { return }
+    w64s(s, -left)
+    let _ = Win.SetWaitableTimer(timer, s, 0, 0, 0, 0)
+    let _ = Com.wait(wait_fp, timer, 100)
+}
+
+/// Records until asked to stop, or for `limit_ms` when it isn't zero. Returns whether to quit as well.
+fn record(dir: str, mic: bool, limit_ms: i64, mut p: Pill, clock: Clock) -> bool needs { Win, Com, std.Unsafe, std.sys.Fs } fails { WinErr, std.sys.IoError } {
+    std.sys.Fs.make_dir_all(dir)?
+    let r = Rec.open(dir, mic, clock)?
+    let timer = Win.CreateWaitableTimerExW(0, 0, 2, 0x001F_0003)
+    let wait_fp = proc_of("kernel32.dll", "WaitForSingleObject")
+    let s = mem(8)
+    let quit = false
+    let marked_until: i64 = 0
+    let problem: Option<WinErr> = .None
+    loop {
+        r.wait_tick(clock, timer, wait_fp, s)
+        try { r.tick(clock)? } catch { WinErr { what, code } => { problem = .Some(WinErr { what, code }); break } }
+        let ms = (clock.now() - r.start) / 10_000
+        if limit_ms > 0 && ms >= limit_ms { break }
+        let stop = false
+        if p.hwnd != 0 {
+            while p.next(false) is .Some(ask) {
+                match ask {
+                    .Toggle => stop = true
+                    .Quit => { stop = true; quit = true }
+                    .Mark => { r.marks.push(ms); marked_until = ms + 2_000 }
+                    .Nothing => {}
+                }
+            }
+            if r.ticks % 30 == 0 {
+                p.show(if ms < marked_until { "Marked ${clock_text(ms)}" } else { "REC ${clock_text(ms)}" }, true)
+            }
+        }
+        if r.ticks % 600 == 0 && free_space(dir) < MIN_FREE { stop = true }
+        if stop { break }
+    }
+    let stats = "pictures=${r.enc.frames} skipped_by_chip=${r.enc.dropped} late=${r.late} ticks=${r.ticks} avg_work_us=${r.work / 10 / std.num.max(r.ticks.to_i64(), 1)} worst_work_us=${r.worst / 10} speakers=${r.mix.src[0].heard} mic=${r.mix.src[1].heard}\n"
+    let marks = ""
+    for m in r.marks { marks.push("$m\n") }
+    let ms = r.close(clock)?
+    std.sys.write_text("$dir\\marks.txt", marks)?
+    std.sys.write_text("$dir\\stats.txt", stats)?
+    launch("--frames \"$dir\" $ms")
+    if problem is .Some(x) { fail WinErr { what: x.what.clone(), code: x.code } }
+    quit
+}
+
+fn run(args: Vec<str>) needs { Win, Com, std.Unsafe, std.sys.Fs, std.sys.Env, std.sys.Clock } fails { WinErr, std.sys.IoError } {
+    let _ = Win.CoInitializeEx(0, 0)
+    ok(Win.MFStartup(0x0002_0070, 0), "start Windows media")?
+    let mic = !args.contains("--no-mic")
+    if args.len() >= 3 && args[0] == "--frames" {
+        make_frames(args[1], std.num.parse_i64(args[2]) ?? 0)?
+        return
+    }
+    let clock = Clock.open()
+    if args.len() >= 3 && args[0] == "--seconds" {
+        let none = Pill.none()
+        let _ = record(args[2], mic, (std.num.parse_i64(args[1]) ?? 10) * 1000, mut none, clock)?
+        return
+    }
+    // After a recording a fresh copy takes over, so all the video memory goes back to the PC.
+    let fresh = args.len() >= 2 && args[0] == "--idle"
+    // Only one copy at a time. A second one would fight over the hotkeys.
+    if !fresh && Win.FindWindowW(wide("BloodRecorderPill"), 0) != 0 { return }
+    let keys = hotkeys()
+    for _ in 0..50 {
+        if keys { break }
+        // The copy before this one may still be closing.
+        std.time.sleep(std.time.millis(100))
+        keys = hotkeys()
+    }
+    let home = "${std.sys.Env.var("USERPROFILE") ?? "C:"}\\Videos\\Recordings"
+    std.sys.Fs.make_dir_all(home)?
+    let p = Pill.open()
+    p.show(if !keys { "Key taken. Click here" } else if fresh { args[1].clone() } else { "Ctrl+Alt+R to record" }, false)
+    // Hand back the memory that was only needed to start up.
+    let _ = Win.SetProcessWorkingSetSize(0xFFFF_FFFF_FFFF_FFFF, 0xFFFF_FFFF_FFFF_FFFF, 0xFFFF_FFFF_FFFF_FFFF)
+    loop {
+        match p.next(true) ?? .Nothing {
+            .Quit => return
+            .Toggle => break
+            _ => p.place()
+        }
+    }
+    p.show("Starting...", false)
+    let dir = "$home\\${dated_path(now_parts())}"
+    while std.sys.Fs.exists(dir)? { dir.push(" b") }
+    let say = "Saved. Ctrl+Alt+R again"
+    let quit = try { record(dir, mic, 0, mut p, clock)? } catch {
+        WinErr { what, code } => {
+            std.sys.write_text("$home\\last-error.txt", "${dated_path(now_parts())}: could not $what (code $code)\n") catch { std.sys.IoError { .. } => () }
+            say = "Problem: see last-error"
+            false
+        }
+        std.sys.IoError { .. } => {
+            say = "Could not write to Videos"
+            false
+        }
+    }
+    std.sys.write_text("$home\\latest.txt", "$dir\n") catch { std.sys.IoError { .. } => () }
+    if !quit { launch("--idle \"$say\"${if mic { "" } else { " --no-mic" }}") }
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.Host, std.Unsafe, Win, Com } {
+        try {
+            run(std.os.args())?
+            0
+        } catch {
+            WinErr { what, code } => {
+                std.sys.Stdio.eprintln("could not $what (code $code)")
+                1
+            }
+            std.sys.IoError { .. } => {
+                std.sys.Stdio.eprintln("could not write the files")
+                1
+            }
+        }
+    }
+}

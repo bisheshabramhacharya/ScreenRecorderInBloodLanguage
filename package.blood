@@ -1,0 +1,11 @@
+Package {
+    name: "recorder"
+    entry: "recorder.main"
+    ffi: Ffi {
+        symbols: ["@indirect", "*"]
+        windows: Link {
+            libs: ["user32", "gdi32", "ole32", "d3d11", "dxgi", "mfplat", "mfreadwrite", "mfuuid", "shell32"]
+            ld_flags: ["-Wl,/SUBSYSTEM:WINDOWS"]
+        }
+    }
+}
